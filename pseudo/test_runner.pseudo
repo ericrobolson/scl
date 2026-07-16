@@ -1,0 +1,167 @@
+-- TestRunner: Test discovery, execution, and reporting for scl test
+
+-- STATE
+
+const DEFAULT_TEST_DIR = "tests"
+const TEST_FILE_SUFFIX = "_test.scl"
+const PASS_LABEL = "PASS"
+const FAIL_LABEL = "FAIL"
+const DOT_FILL_WIDTH = 40
+const ASSERTION_KEY = "__scl_assertion_count"
+
+struct TestRunnerState {
+    test_dir: string
+    vm: VMState
+    results: [TestResult]
+    total_assertions: int
+}
+
+struct TestSuiteResult {
+    total: int
+    passed: int
+    failed: int
+    assertion_count: int
+    results: [TestResult]
+}
+
+-- DISCOVERY
+
+fn discover_test_files(test_dir: string) -> [string]
+    let files: [string] = []
+    let entries = HOST_list_dir(test_dir)
+    for entry in entries
+        let full_path = test_dir + "/" + entry
+        if HOST_is_directory(full_path)
+            let nested = discover_test_files(full_path)
+            for f in nested
+                HOST_list_append(files, f)
+        else if HOST_ends_with(entry, TEST_FILE_SUFFIX)
+            HOST_list_append(files, full_path)
+    return files
+
+-- EXECUTION
+
+fn increment_assertions(vm: VMState)
+    HOST_vm_set_global(vm, ASSERTION_KEY, HOST_vm_get_global(vm, ASSERTION_KEY) + 1)
+
+fn register_test_builtins(vm: VMState)
+    HOST_vm_set_global(vm, ASSERTION_KEY, 0)
+    HOST_vm_register_fn(vm, "assert=", fn(actual, expected)
+        increment_assertions(vm)
+        if actual != expected
+            HOST_error("assert= failed: expected " + HOST_to_string(expected) + ", got " + HOST_to_string(actual))
+    )
+    HOST_vm_register_fn(vm, "assert-truthy", fn(expr)
+        increment_assertions(vm)
+        if expr == nil or expr == false
+            HOST_error("assert-truthy failed: got " + HOST_to_string(expr))
+    )
+    HOST_vm_register_fn(vm, "assert-falsy", fn(expr)
+        increment_assertions(vm)
+        if expr != nil and expr != false
+            HOST_error("assert-falsy failed: got " + HOST_to_string(expr))
+    )
+    HOST_vm_register_fn(vm, "assert-throws", fn(thunk)
+        increment_assertions(vm)
+        let ok, err = HOST_pcall(thunk)
+        if ok
+            HOST_error("assert-throws failed: expected error but none was thrown")
+    )
+    HOST_vm_register_fn(vm, "assert-match", fn(pattern, actual)
+        increment_assertions(vm)
+        let actual_str = HOST_to_string(actual)
+        if not HOST_regex_match(pattern, actual_str)
+            HOST_error("assert-match failed: '" + actual_str + "' did not match '" + pattern + "'")
+    )
+
+fn compile_test_file(file_path: string, vm: VMState) -> Result<[TestCase], string>
+    let source = HOST_read_file(file_path)
+    if source == nil
+        return Err("could not read file: " + file_path)
+    let forms = read_all(source, file_path)
+    let expanded = expand_macros(forms)
+    let lua_code = codegen(expanded)
+    let load_ok, load_err = HOST_vm_load(vm, lua_code, file_path)
+    if not load_ok
+        return Err("compile error in " + file_path + ": " + HOST_to_string(load_err))
+    return Ok(HOST_vm_get_registered_tests(vm))
+
+fn execute_test(test: TestCase, vm: VMState) -> TestResult
+    HOST_vm_set_global(vm, ASSERTION_KEY, 0)
+    let ok, err = HOST_pcall(fn()
+        HOST_vm_call(vm, test.body)
+    )
+    let assertions = HOST_vm_get_global(vm, ASSERTION_KEY)
+    if ok
+        return TestResult { test_name: test.name, status: TestStatus.Pass, assertion_count: assertions, failure_message: nil }
+    return TestResult { test_name: test.name, status: TestStatus.Fail, assertion_count: assertions, failure_message: HOST_to_string(err) }
+
+-- REPORTING
+
+fn format_result(result: TestResult) -> string
+    let dot_count = DOT_FILL_WIDTH - HOST_strlen(result.test_name)
+    if dot_count < 2
+        dot_count = 2
+    let dots = HOST_repeat_char('.', dot_count)
+    let label = PASS_LABEL
+    if result.status != TestStatus.Pass
+        label = FAIL_LABEL
+    return "  " + result.test_name + " " + dots + " " + label
+
+fn format_summary(suite: TestSuiteResult) -> string
+    return HOST_int_to_string(suite.total) + " tests, "
+        + HOST_int_to_string(suite.assertion_count) + " assertions, "
+        + HOST_int_to_string(suite.failed) + " failures"
+
+fn print_results(suite: TestSuiteResult)
+    let by_ns: map<string, [TestResult]> = {}
+    for r in suite.results
+        let ns = HOST_extract_namespace(r.test_name)
+        if not HOST_map_has(by_ns, ns)
+            HOST_map_set(by_ns, ns, [])
+        HOST_list_append(HOST_map_get(by_ns, ns), r)
+    for ns in HOST_map_keys(by_ns)
+        HOST_println("")
+        HOST_println(ns)
+        for r in HOST_map_get(by_ns, ns)
+            HOST_println(format_result(r))
+    HOST_println("")
+    HOST_println(format_summary(suite))
+
+-- ENTRY
+
+fn run_tests(project: ProjectConfig, vm: VMState) -> TestSuiteResult
+    let test_dir = project.test_dir
+    if test_dir == ""
+        test_dir = DEFAULT_TEST_DIR
+    HOST_println("Running tests...")
+    register_test_builtins(vm)
+    let files = discover_test_files(test_dir)
+    let all_results: [TestResult] = []
+    let total_assertions = 0
+    for file_path in files
+        let compile_result = compile_test_file(file_path, vm)
+        if is_err(compile_result)
+            HOST_println("ERROR: " + unwrap_err(compile_result))
+            continue
+        let cases = unwrap_ok(compile_result)
+        for test in cases
+            let result = execute_test(test, vm)
+            HOST_list_append(all_results, result)
+            total_assertions = total_assertions + result.assertion_count
+    let passed = 0
+    let failed = 0
+    for r in all_results
+        if r.status == TestStatus.Pass
+            passed = passed + 1
+        else
+            failed = failed + 1
+    let suite = TestSuiteResult {
+        total: HOST_list_len(all_results),
+        passed: passed,
+        failed: failed,
+        assertion_count: total_assertions,
+        results: all_results
+    }
+    print_results(suite)
+    return suite

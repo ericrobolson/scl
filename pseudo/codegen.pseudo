@@ -1,0 +1,480 @@
+-- Codegen: AST to Lua 5.4 code emission with source maps
+
+const SOURCE_MAP_PREFIX = "-- @scl:"
+const MODULE_TABLE_NAME = "M"
+const REQUIRE_ALIAS_PREFIX = "_"
+const ARITY_SELECT_VAR = "_n"
+const INDENT_WIDTH = 2
+const MAX_EMIT_DEPTH = 64
+
+-- STATE ──────────────────────────────────────────────────────
+
+struct SourceMapEntry {
+    lua_line: int
+    scl_file: string
+    scl_line: int
+}
+
+struct CodegenState {
+    output_lines: list<string>
+    source_map: list<SourceMapEntry>
+    indent_level: int
+    current_ns: string?
+    required_aliases: map<string, string>
+    lua_line_counter: int
+}
+
+fn new_codegen_state() -> CodegenState {
+    return CodegenState {
+        output_lines: [],
+        source_map: [],
+        indent_level: 0,
+        current_ns: nil,
+        required_aliases: {},
+        lua_line_counter: 0
+    }
+}
+
+-- HELPERS ────────────────────────────────────────────────────
+
+fn indent_string(state: CodegenState) -> string {
+    return repeat(" ", state.indent_level * INDENT_WIDTH)
+}
+
+fn emit_source_map_comment(file: string, line: int) -> string {
+    return SOURCE_MAP_PREFIX + file + ":" + to_string(line)
+}
+
+fn emit_line(state: &CodegenState, code: string, loc: SourceLocation?) {
+    let prefix = indent_string(state)
+    let suffix = ""
+    if loc != nil {
+        suffix = " " + emit_source_map_comment(loc.source_file, loc.source_line)
+        append(state.source_map, SourceMapEntry {
+            lua_line: state.lua_line_counter,
+            scl_file: loc.source_file,
+            scl_line: loc.source_line
+        })
+    }
+    append(state.output_lines, prefix + code + suffix)
+    state.lua_line_counter = state.lua_line_counter + 1
+}
+
+fn emit_blank(state: &CodegenState) {
+    append(state.output_lines, "")
+    state.lua_line_counter = state.lua_line_counter + 1
+}
+
+fn indent(state: &CodegenState) {
+    state.indent_level = state.indent_level + 1
+}
+
+fn dedent(state: &CodegenState) {
+    state.indent_level = state.indent_level - 1
+}
+
+fn resolve_call_target(state: CodegenState, name: string) -> string {
+    for alias, module_name in state.required_aliases {
+        if starts_with(name, module_name + "/") {
+            let bare = strip_prefix(name, module_name + "/")
+            return alias + "[\"" + bare + "\"]"
+        }
+    }
+    return name
+}
+
+fn emit_atom(expr: SExpr) -> string {
+    match expr.type {
+        SExprType.Nil     -> return "nil"
+        SExprType.Bool    -> return expr.value
+        SExprType.Number  -> return expr.value
+        SExprType.String  -> return "\"" + escape_lua_string(expr.value) + "\""
+        SExprType.Keyword -> return "\"" + expr.value + "\""
+        SExprType.Atom    -> return expr.value
+    }
+}
+
+fn escape_lua_string(s: string) -> string {
+    return replace_all(replace_all(s, "\\", "\\\\"), "\"", "\\\"")
+}
+
+-- DESTRUCTURING ──────────────────────────────────────────────
+
+fn emit_sequential_destructure(
+    state: &CodegenState,
+    binding: DestructureBinding,
+    source_expr: string,
+    loc: SourceLocation?
+) {
+    for i, name in enumerate(binding.names) {
+        let idx = i + 1
+        emit_line(state, "local " + name + " = " + source_expr + "[" + to_string(idx) + "]", loc)
+    }
+    if binding.rest_name != nil {
+        let rest_start = length(binding.names) + 1
+        emit_line(state,
+            "local " + binding.rest_name + " = table.pack(select(" +
+            to_string(rest_start) + ", table.unpack(" + source_expr + ")))",
+            loc
+        )
+    }
+}
+
+fn emit_associative_destructure(
+    state: &CodegenState,
+    binding: DestructureBinding,
+    source_expr: string,
+    loc: SourceLocation?
+) {
+    for name in binding.key_names {
+        emit_line(state, "local " + name + " = " + source_expr + "[\"" + name + "\"]", loc)
+    }
+}
+
+-- SPECIAL_FORMS ──────────────────────────────────────────────
+
+fn emit_ns(state: &CodegenState, expr: SExpr) {
+    let ns_name = expr.children[1].value
+    state.current_ns = ns_name
+    emit_line(state, "local " + MODULE_TABLE_NAME + " = {}", expr.location)
+    emit_blank(state)
+
+    if length(expr.children) > 2 {
+        let require_form = expr.children[2]
+        emit_requires(state, require_form)
+        emit_blank(state)
+    }
+}
+
+fn emit_requires(state: &CodegenState, require_form: SExpr) {
+    for child in require_form.children {
+        if child.type == SExprType.Vector and length(child.children) >= 2 {
+            let module_path = child.children[0].value
+            let alias = REQUIRE_ALIAS_PREFIX + child.children[1].value
+            let lua_module = replace_all(module_path, "/", ".")
+            emit_line(state, "local " + alias + " = require(\"" + lua_module + "\")", child.location)
+            state.required_aliases[alias] = module_path
+        }
+    }
+}
+
+fn emit_def(state: &CodegenState, expr: SExpr) {
+    let name = expr.children[1].value
+    let value_code = emit_expr(state, expr.children[2])
+    emit_line(state, MODULE_TABLE_NAME + "[\"" + name + "\"] = " + value_code, expr.location)
+}
+
+fn emit_defn(state: &CodegenState, expr: SExpr) {
+    let name = expr.children[1].value
+    let params_expr = expr.children[2]
+
+    if params_expr.type == SExprType.Vector {
+        emit_single_arity_defn(state, name, params_expr, expr.children, expr.location)
+    } else if params_expr.type == SExprType.List {
+        emit_multi_arity(state, name, expr.children, expr.location)
+    }
+}
+
+fn emit_single_arity_defn(
+    state: &CodegenState,
+    name: string,
+    params: SExpr,
+    children: list<SExpr>,
+    loc: SourceLocation
+) {
+    let param_names = extract_param_names(params)
+    let param_str = join(param_names, ", ")
+    emit_line(state, MODULE_TABLE_NAME + "[\"" + name + "\"] = function(" + param_str + ")", loc)
+    indent(state)
+    emit_body(state, children, 3)
+    dedent(state)
+    emit_line(state, "end", nil)
+}
+
+fn emit_multi_arity(
+    state: &CodegenState,
+    name: string,
+    children: list<SExpr>,
+    loc: SourceLocation
+) {
+    emit_line(state, MODULE_TABLE_NAME + "[\"" + name + "\"] = function(...)", loc)
+    indent(state)
+    emit_line(state, "local " + ARITY_SELECT_VAR + " = select('#', ...)", nil)
+
+    let branch_index = 0
+    for i in range(2, length(children)) {
+        let branch = children[i]
+        let params = branch.children[0]
+        let count = length(params.children)
+        let keyword = if branch_index == 0 then "if" else "elseif"
+        emit_line(state, keyword + " " + ARITY_SELECT_VAR + " == " + to_string(count) + " then", nil)
+        indent(state)
+        emit_arity_branch_locals(state, params)
+        emit_body(state, branch.children, 1)
+        dedent(state)
+        branch_index = branch_index + 1
+    }
+
+    emit_line(state, "else error(\"wrong arity\") end", nil)
+    dedent(state)
+    emit_line(state, "end", nil)
+}
+
+fn emit_arity_branch_locals(state: &CodegenState, params: SExpr) {
+    let names = extract_param_names(params)
+    if length(names) > 0 {
+        emit_line(state, "local " + join(names, ", ") + " = ...", nil)
+    }
+}
+
+fn emit_fn(state: &CodegenState, expr: SExpr) -> string {
+    let params = expr.children[1]
+    let param_names = extract_param_names(params)
+    let param_str = join(param_names, ", ")
+    emit_line(state, "function(" + param_str + ")", expr.location)
+    indent(state)
+    emit_body(state, expr.children, 2)
+    dedent(state)
+    emit_line(state, "end", nil)
+    return ""
+}
+
+fn emit_let(state: &CodegenState, expr: SExpr) {
+    let bindings = expr.children[1]
+    emit_line(state, "do", expr.location)
+    indent(state)
+    let i = 0
+    while i < length(bindings.children) {
+        let name_expr = bindings.children[i]
+        let val_expr = bindings.children[i + 1]
+        let val_code = emit_expr(state, val_expr)
+        emit_line(state, "local " + name_expr.value + " = " + val_code, name_expr.location)
+        i = i + 2
+    }
+    emit_body(state, expr.children, 2)
+    dedent(state)
+    emit_line(state, "end", nil)
+}
+
+fn emit_if(state: &CodegenState, expr: SExpr) {
+    let test_code = emit_expr(state, expr.children[1])
+    emit_line(state, "if " + test_code + " then", expr.location)
+    indent(state)
+    emit_form(state, expr.children[2])
+    dedent(state)
+    if length(expr.children) > 3 {
+        emit_line(state, "else", nil)
+        indent(state)
+        emit_form(state, expr.children[3])
+        dedent(state)
+    }
+    emit_line(state, "end", nil)
+}
+
+fn emit_do(state: &CodegenState, expr: SExpr) {
+    emit_line(state, "do", expr.location)
+    indent(state)
+    emit_body(state, expr.children, 1)
+    dedent(state)
+    emit_line(state, "end", nil)
+}
+
+fn emit_quote(state: &CodegenState, expr: SExpr) -> string {
+    return emit_quote_value(expr.children[1])
+}
+
+fn emit_quote_value(expr: SExpr) -> string {
+    match expr.type {
+        SExprType.Atom    -> return "{type=\"atom\", value=\"" + expr.value + "\"}"
+        SExprType.Number  -> return "{type=\"number\", value=" + expr.value + "}"
+        SExprType.String  -> return "{type=\"string\", value=\"" + escape_lua_string(expr.value) + "\"}"
+        SExprType.List    -> {
+            let items = map(expr.children, emit_quote_value)
+            return "{type=\"list\", " + join(items, ", ") + "}"
+        }
+        _                 -> return "nil"
+    }
+}
+
+fn emit_try_catch(state: &CodegenState, expr: SExpr) {
+    let body = expr.children[1]
+    let catch_form = expr.children[2]
+    let err_name = catch_form.children[1].value
+    emit_line(state, "local ok, " + err_name + " = pcall(function()", expr.location)
+    indent(state)
+    emit_form(state, body)
+    dedent(state)
+    emit_line(state, "end)", nil)
+    emit_line(state, "if not ok then", nil)
+    indent(state)
+    emit_body(state, catch_form.children, 2)
+    dedent(state)
+    emit_line(state, "end", nil)
+}
+
+fn emit_coroutine(state: &CodegenState, expr: SExpr) -> string {
+    let inner = expr.children[1]
+    return "coroutine.create(" + emit_expr(state, inner) + ")"
+}
+
+fn emit_yield(state: &CodegenState, expr: SExpr) {
+    let val_code = emit_expr(state, expr.children[1])
+    emit_line(state, "coroutine.yield(" + val_code + ")", expr.location)
+}
+
+fn emit_resume(state: &CodegenState, expr: SExpr) -> string {
+    let co_code = emit_expr(state, expr.children[1])
+    return "coroutine.resume(" + co_code + ")"
+}
+
+fn emit_loop_recur(state: &CodegenState, expr: SExpr) {
+    let bindings = expr.children[1]
+    emit_line(state, "while true do", expr.location)
+    indent(state)
+
+    let bind_names = []
+    let i = 0
+    while i < length(bindings.children) {
+        let name = bindings.children[i].value
+        let init_code = emit_expr(state, bindings.children[i + 1])
+        emit_line(state, "local " + name + " = " + init_code, nil)
+        append(bind_names, name)
+        i = i + 2
+    }
+
+    emit_body_with_recur(state, expr.children, 2, bind_names)
+    emit_line(state, "break", nil)
+    dedent(state)
+    emit_line(state, "end", nil)
+}
+
+fn emit_body_with_recur(
+    state: &CodegenState,
+    children: list<SExpr>,
+    start: int,
+    bind_names: list<string>
+) {
+    for i in range(start, length(children)) {
+        let child = children[i]
+        if is_recur_form(child) {
+            for j in range(0, length(bind_names)) {
+                let new_val = emit_expr(state, child.children[j + 1])
+                emit_line(state, bind_names[j] + " = " + new_val, child.location)
+            }
+        } else {
+            emit_form(state, child)
+        }
+    }
+}
+
+fn is_recur_form(expr: SExpr) -> bool {
+    return expr.type == SExprType.List
+        and length(expr.children) > 0
+        and expr.children[0].value == "recur"
+}
+
+fn emit_lua_interop(state: &CodegenState, expr: SExpr) {
+    let raw_lua = expr.children[1].value
+    emit_line(state, raw_lua, expr.location)
+}
+
+fn emit_fn_call(state: &CodegenState, expr: SExpr) -> string {
+    let fn_name = expr.children[0].value
+    let target = resolve_call_target(state, fn_name)
+    let args = []
+    for i in range(1, length(expr.children)) {
+        append(args, emit_expr(state, expr.children[i]))
+    }
+    return target + "(" + join(args, ", ") + ")"
+}
+
+fn extract_param_names(params: SExpr) -> list<string> {
+    let names = []
+    for child in params.children {
+        if child.value != "&" {
+            append(names, child.value)
+        }
+    }
+    return names
+}
+
+fn emit_body(state: &CodegenState, children: list<SExpr>, start: int) {
+    let last = length(children) - 1
+    for i in range(start, length(children)) {
+        if i == last {
+            let code = emit_expr(state, children[i])
+            if code != "" {
+                emit_line(state, "return " + code, children[i].location)
+            }
+        } else {
+            emit_form(state, children[i])
+        }
+    }
+}
+
+fn emit_expr(state: &CodegenState, expr: SExpr) -> string {
+    if expr.type != SExprType.List {
+        return emit_atom(expr)
+    }
+    let head = expr.children[0].value
+    match head {
+        "quote"     -> return emit_quote(state, expr)
+        "coroutine" -> return emit_coroutine(state, expr)
+        "resume"    -> return emit_resume(state, expr)
+        _           -> return emit_fn_call(state, expr)
+    }
+}
+
+fn emit_form(state: &CodegenState, expr: SExpr) {
+    if expr.type != SExprType.List {
+        emit_line(state, emit_atom(expr), expr.location)
+        return
+    }
+    let head = expr.children[0].value
+    match head {
+        "ns"    -> emit_ns(state, expr)
+        "def"   -> emit_def(state, expr)
+        "defn"  -> emit_defn(state, expr)
+        "fn"    -> emit_fn(state, expr)
+        "let"   -> emit_let(state, expr)
+        "if"    -> emit_if(state, expr)
+        "do"    -> emit_do(state, expr)
+        "try"   -> emit_try_catch(state, expr)
+        "yield" -> emit_yield(state, expr)
+        "loop"  -> emit_loop_recur(state, expr)
+        "lua"   -> emit_lua_interop(state, expr)
+        _       -> {
+            let code = emit_fn_call(state, expr)
+            emit_line(state, code, expr.location)
+        }
+    }
+}
+
+-- ENTRY ──────────────────────────────────────────────────────
+
+fn generate(forms: list<SExpr>, file_path: string) -> LuaChunk {
+    let state = new_codegen_state()
+
+    for form in forms {
+        emit_form(&state, form)
+        emit_blank(&state)
+    }
+
+    if state.current_ns != nil {
+        emit_line(&state, "return " + MODULE_TABLE_NAME, nil)
+    }
+
+    let source = join(state.output_lines, "\n")
+    let mappings = []
+    for entry in state.source_map {
+        append(mappings, SourceMapping {
+            scl_line: entry.scl_line,
+            lua_line: entry.lua_line
+        })
+    }
+
+    return LuaChunk {
+        lua_source: source,
+        source_map: mappings
+    }
+}

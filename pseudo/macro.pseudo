@@ -1,0 +1,182 @@
+-- Macro: Macro expansion with auto-gensym for SCL
+
+-- STATE
+
+const GENSYM_PREFIX = "_G"
+const AUTO_GENSYM_SUFFIX = "#"
+const DEFMACRO_FORM = "defmacro"
+const DEFN_FORM = "defn"
+const MIN_DEFMACRO_CHILDREN = 4
+const MIN_DEFN_WITH_DOC_CHILDREN = 5
+const DOCSTRING_POSITION = 2
+
+struct ExpanderState {
+    macro_registry: map<string, MacroDef>
+    gensym_counter: int
+}
+
+fn is_macro_call(form: SExpr, state: ExpanderState) -> bool
+    if form.type != SExprType.List
+        return false
+    if form.children.length == 0
+        return false
+    let head = form.children[0]
+    if head.type != SExprType.Atom
+        return false
+    return state.macro_registry.contains(head.value)
+
+-- GENSYM
+
+fn next_gensym(prefix: string, state: ExpanderState) -> string
+    let id = state.gensym_counter
+    state.gensym_counter = state.gensym_counter + 1
+    return prefix + GENSYM_PREFIX + HOST_int_to_string(id)
+
+fn make_atom(value: string, loc: SourceLocation) -> SExpr
+    return SExpr {
+        type: SExprType.Atom
+        value: value
+        location: loc
+        children: []
+        keys: []
+        values: []
+    }
+
+fn resolve_gensyms(form: SExpr, state: ExpanderState) -> SExpr
+    let gensym_map: map<string, string> = {}
+    return resolve_gensyms_walk(form, gensym_map, state)
+
+fn resolve_gensyms_walk(form: SExpr, gensym_map: map<string, string>, state: ExpanderState) -> SExpr
+    if form.type == SExprType.Atom
+        if not HOST_string_ends_with(form.value, AUTO_GENSYM_SUFFIX)
+            return form
+        if gensym_map.contains(form.value)
+            return make_atom(gensym_map[form.value], form.location)
+        let prefix = HOST_string_slice(form.value, 0, HOST_string_length(form.value) - 1)
+        let name = next_gensym(prefix, state)
+        gensym_map[form.value] = name
+        return make_atom(name, form.location)
+    if form.type != SExprType.List
+        return form
+    let resolved: [SExpr] = []
+    for child in form.children
+        resolved.append(resolve_gensyms_walk(child, gensym_map, state))
+    return SExpr {
+        type: SExprType.List
+        location: form.location
+        value: ""
+        children: resolved
+        keys: []
+        values: []
+    }
+
+-- EXPANSION
+
+fn register_macro(form: SExpr, state: ExpanderState)
+    let name = form.children[1].value
+    let params_expr = form.children[2]
+    let param_names: [string] = []
+    for p in params_expr.children
+        param_names.append(p.value)
+    let body = form.children[3]
+    state.macro_registry[name] = MacroDef {
+        name: name
+        params: param_names
+        body: body
+        namespace: ""
+    }
+
+fn substitute(body: SExpr, bindings: map<string, SExpr>) -> SExpr
+    if body.type == SExprType.Atom
+        if bindings.contains(body.value)
+            return bindings[body.value]
+        return body
+    if body.type != SExprType.List
+        return body
+    let result: [SExpr] = []
+    for child in body.children
+        result.append(substitute(child, bindings))
+    return SExpr {
+        type: SExprType.List
+        location: body.location
+        value: ""
+        children: result
+        keys: []
+        values: []
+    }
+
+fn apply_macro(macro_def: MacroDef, args: [SExpr], state: ExpanderState) -> SExpr
+    let bindings: map<string, SExpr> = {}
+    for i in 0..macro_def.params.length
+        bindings[macro_def.params[i]] = args[i]
+    let expanded = substitute(macro_def.body, bindings)
+    let gensymed = resolve_gensyms(expanded, state)
+    return expand_form(gensymed, state)
+
+fn extract_docstring(form: SExpr) -> (string?, SExpr)
+    if form.type != SExprType.List
+        return (nil, form)
+    if form.children.length < MIN_DEFN_WITH_DOC_CHILDREN
+        return (nil, form)
+    let head = form.children[0]
+    if head.type != SExprType.Atom or head.value != DEFN_FORM
+        return (nil, form)
+    let candidate = form.children[DOCSTRING_POSITION]
+    if candidate.type != SExprType.String
+        return (nil, form)
+    let docstring = candidate.value
+    let new_children: [SExpr] = []
+    for i in 0..form.children.length
+        if i != DOCSTRING_POSITION
+            new_children.append(form.children[i])
+    let modified = SExpr {
+        type: SExprType.List
+        location: form.location
+        value: ""
+        children: new_children
+        keys: []
+        values: []
+    }
+    return (docstring, modified)
+
+fn expand_form(form: SExpr, state: ExpanderState) -> SExpr
+    if form.type != SExprType.List
+        return form
+    if form.children.length == 0
+        return form
+    let head = form.children[0]
+    if head.type == SExprType.Atom and head.value == DEFMACRO_FORM
+        register_macro(form, state)
+        return SExpr {
+            type: SExprType.Nil
+            value: ""
+            location: form.location
+            children: []
+            keys: []
+            values: []
+        }
+    if is_macro_call(form, state)
+        let macro_def = state.macro_registry[head.value]
+        let args = form.children[1..]
+        return apply_macro(macro_def, args, state)
+    let expanded_children: [SExpr] = []
+    for child in form.children
+        expanded_children.append(expand_form(child, state))
+    return SExpr {
+        type: SExprType.List
+        location: form.location
+        value: ""
+        children: expanded_children
+        keys: []
+        values: []
+    }
+
+-- ENTRY
+
+fn expand_all(forms: [SExpr], state: ExpanderState) -> [SExpr]
+    let result: [SExpr] = []
+    for form in forms
+        let expanded = expand_form(form, state)
+        if expanded.type != SExprType.Nil
+            result.append(expanded)
+    return result

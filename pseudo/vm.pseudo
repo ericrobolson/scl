@@ -1,0 +1,199 @@
+-- VM: Lua 5.4 VM wrapper with host API and capability gating
+
+const CAP_KEYWORD_TERMINAL = ":terminal"
+const CAP_KEYWORD_FILESYSTEM = ":filesystem"
+const CAP_KEYWORD_PROCESS = ":process"
+const CAP_KEYWORD_NETWORK = ":network"
+const CAP_KEYWORD_HOTRELOAD = ":hotreload"
+
+const SCL_SOURCE_MARKER = "-- @scl:"
+const SOURCE_MARKER_FIELD_COUNT = 3
+
+-- STATE -----------------------------------------------------------------------
+struct HostFunction {
+    name: string
+    required_cap: Capability?
+    handler: fn(args: list<string>) -> string
+}
+
+struct SourceMapEntry {
+    lua_file: string, lua_line: int, scl_file: string, scl_line: int
+}
+
+struct VMState {
+    lua_state: opaque
+    loaded_modules: map<string, bool>
+    capabilities: set<Capability>
+}
+
+fn vm_create(capabilities: [Capability]) -> VMState
+    let state = VMState {
+        lua_state: HOST_lua_newstate(),
+        loaded_modules: {},
+        capabilities: set_from(capabilities)
+    }
+    HOST_lua_openlibs(state.lua_state)
+    register_host_api(state)
+    register_capable_fn(state)
+    return state
+
+fn vm_destroy(state: VMState)
+    HOST_lua_close(state.lua_state)
+
+-- CAPABILITY ------------------------------------------------------------------
+fn gate_capability(state: VMState, cap: Capability, fn_name: string)
+    if not set_contains(state.capabilities, cap)
+        let keyword = capability_to_keyword(cap)
+        HOST_lua_error(state.lua_state,
+            fn_name + " requires " + keyword + " capability (not available on this platform)")
+
+fn capability_to_keyword(cap: Capability) -> string
+    match cap
+        Terminal -> CAP_KEYWORD_TERMINAL,     Filesystem -> CAP_KEYWORD_FILESYSTEM
+        Process  -> CAP_KEYWORD_PROCESS,      Network    -> CAP_KEYWORD_NETWORK
+        HotReload -> CAP_KEYWORD_HOTRELOAD
+
+fn keyword_to_capability(kw: string) -> Capability?
+    match kw
+        CAP_KEYWORD_TERMINAL -> Terminal,     CAP_KEYWORD_FILESYSTEM -> Filesystem
+        CAP_KEYWORD_PROCESS  -> Process,      CAP_KEYWORD_NETWORK    -> Network
+        CAP_KEYWORD_HOTRELOAD -> HotReload,   _ -> nil
+
+fn register_capable_fn(state: VMState)
+    let handler = fn(args: list<string>) -> string
+        let cap = keyword_to_capability(args[0])
+        if cap == nil then return "false"
+        return bool_to_string(set_contains(state.capabilities, cap))
+    HOST_lua_register(state.lua_state, "capable_QMARK", handler)
+
+-- HOST_API --------------------------------------------------------------------
+-- Entries: { name, required_cap, handler } -- nil cap = always available
+fn register_host_api(state: VMState)
+    register_module(state, "scl.io", [
+        { "println", nil, host_io_println },  { "print", nil, host_io_print },
+        { "read_line", nil, host_io_read_line },
+        { "slurp", Filesystem, host_io_slurp },  { "spit", Filesystem, host_io_spit }
+    ])
+    register_module(state, "scl.fs", [
+        { "exists_QMARK", Filesystem, host_fs_exists },
+        { "read_file", Filesystem, host_fs_read_file },
+        { "write_file", Filesystem, host_fs_write_file },
+        { "list_dir", Filesystem, host_fs_list_dir },
+        { "mkdir", Filesystem, host_fs_mkdir },
+        { "rm", Filesystem, host_fs_rm },  { "stat", Filesystem, host_fs_stat }
+    ])
+    register_module(state, "scl.os", [
+        { "exit", nil, host_os_exit },        { "env", Process, host_os_env },
+        { "cwd", Process, host_os_cwd },      { "exec", Process, host_os_exec },
+        { "args", nil, host_os_args }
+    ])
+    register_module(state, "scl.str", [
+        { "str", nil, host_str_str },         { "split", nil, host_str_split },
+        { "join", nil, host_str_join },        { "trim", nil, host_str_trim },
+        { "starts_with_QMARK", nil, host_str_starts_with },
+        { "ends_with_QMARK", nil, host_str_ends_with },
+        { "replace", nil, host_str_replace },  { "format", nil, host_str_format }
+    ])
+    register_module(state, "scl.math", [
+        { "add", nil, host_math_add },    { "sub", nil, host_math_sub },
+        { "mul", nil, host_math_mul },    { "div", nil, host_math_div },
+        { "mod", nil, host_math_mod },    { "abs", nil, host_math_abs },
+        { "min", nil, host_math_min },    { "max", nil, host_math_max },
+        { "floor", nil, host_math_floor },{ "ceil", nil, host_math_ceil },
+        { "round", nil, host_math_round }
+    ])
+    register_module(state, "scl.coll", [
+        { "map", nil, host_coll_map },       { "filter", nil, host_coll_filter },
+        { "reduce", nil, host_coll_reduce },  { "first", nil, host_coll_first },
+        { "rest", nil, host_coll_rest },      { "count", nil, host_coll_count },
+        { "conj", nil, host_coll_conj },      { "assoc", nil, host_coll_assoc },
+        { "dissoc", nil, host_coll_dissoc },  { "get", nil, host_coll_get },
+        { "keys", nil, host_coll_keys },      { "vals", nil, host_coll_vals },
+        { "merge", nil, host_coll_merge }
+    ])
+    register_module(state, "scl.test", [
+        { "deftest", nil, host_test_deftest },
+        { "assert_EQ", nil, host_test_assert_eq },
+        { "assert_truthy", nil, host_test_assert_truthy },
+        { "assert_falsy", nil, host_test_assert_falsy },
+        { "assert_throws", nil, host_test_assert_throws },
+        { "assert_match", nil, host_test_assert_match }
+    ])
+
+fn register_module(state: VMState, module_name: string, functions: [HostFunction])
+    HOST_lua_newtable(state.lua_state)
+    for each func in functions
+        let wrapped = fn(args: list<string>) -> string
+            if func.required_cap != nil
+                gate_capability(state, func.required_cap, module_name + "/" + func.name)
+            return func.handler(args)
+        HOST_lua_setfield(state.lua_state, func.name, wrapped)
+    HOST_lua_setglobal(state.lua_state, lua_table_name(module_name))
+
+fn lua_table_name(module_name: string) -> string
+    return string_replace(module_name, ".", "_")
+
+-- ERROR_REWRITING -------------------------------------------------------------
+fn rewrite_error(error: string, source_maps: [SourceMapEntry]) -> string
+    let result = []
+    for each line in string_split(error, "\n")
+        append(result, try_rewrite_line(line, source_maps))
+    return string_join(result, "\n")
+
+fn try_rewrite_line(line: string, source_maps: [SourceMapEntry]) -> string
+    let marker_pos = string_find(line, SCL_SOURCE_MARKER)
+    if marker_pos < 0
+        return line
+    let parts = string_split(string_substring(line, marker_pos + string_length(SCL_SOURCE_MARKER)), ":")
+    if length(parts) < SOURCE_MARKER_FIELD_COUNT - 1 then return line
+    let scl_file = parts[0]
+    let scl_line = parse_int(parts[1])
+    if scl_line < 0 then return line
+    return scl_file + ":" + int_to_string(scl_line) + ": " + extract_message(line)
+
+fn extract_message(lua_error_line: string) -> string
+    let colon_count = 0
+    let msg_start = 0
+    for i in 0..string_length(lua_error_line)
+        if char_at(lua_error_line, i) == ':'
+            colon_count = colon_count + 1
+            if colon_count == SOURCE_MARKER_FIELD_COUNT
+                msg_start = i + 2
+                break
+    return string_substring(lua_error_line, msg_start)
+
+-- MODULE_LOADING --------------------------------------------------------------
+fn vm_load_module(state: VMState, name: string, chunk: LuaChunk) -> Result<void, string>
+    let load_result = HOST_lua_loadstring(state.lua_state, chunk.lua_source)
+    if load_result != 0
+        let err = HOST_lua_tostring(state.lua_state, -1)
+        return Err(rewrite_error(err, source_maps_from_chunk(name, chunk)))
+    let call_result = HOST_lua_pcall(state.lua_state, 0, 1)
+    if call_result != 0
+        let err = HOST_lua_tostring(state.lua_state, -1)
+        return Err(rewrite_error(err, source_maps_from_chunk(name, chunk)))
+    HOST_lua_setfield_package_loaded(state.lua_state, name)
+    map_set(state.loaded_modules, name, true)
+    return Ok(void)
+
+fn source_maps_from_chunk(module_name: string, chunk: LuaChunk) -> [SourceMapEntry]
+    let entries = []
+    let lua_f = module_name + ".lua"
+    let scl_f = module_name + ".scl"
+    for each m in chunk.source_map
+        append(entries, SourceMapEntry { lua_f, m.lua_line, scl_f, m.scl_line })
+    return entries
+
+-- ENTRY -----------------------------------------------------------------------
+fn vm_execute(state: VMState, chunk: LuaChunk) -> Result<string, string>
+    let load_result = HOST_lua_loadstring(state.lua_state, chunk.lua_source)
+    if load_result != 0
+        let err = HOST_lua_tostring(state.lua_state, -1)
+        return Err(rewrite_error(err, source_maps_from_chunk("main", chunk)))
+    let call_result = HOST_lua_pcall(state.lua_state, 0, 1)
+    if call_result != 0
+        let err = HOST_lua_tostring(state.lua_state, -1)
+        return Err(rewrite_error(err, source_maps_from_chunk("main", chunk)))
+    let result = HOST_lua_tostring(state.lua_state, -1)
+    HOST_lua_pop(state.lua_state, 1)
+    return Ok(result)

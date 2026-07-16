@@ -1,0 +1,217 @@
+-- Reader: S-expression parser for SCL source code
+
+-- STATE
+
+struct ReaderState {
+    source: string
+    pos: int
+    file_path: string
+    line: int
+    col: int
+}
+
+const OPEN_PAREN = '('
+const CLOSE_PAREN = ')'
+const OPEN_BRACKET = '['
+const CLOSE_BRACKET = ']'
+const OPEN_BRACE = '{'
+const CLOSE_BRACE = '}'
+const DOUBLE_QUOTE = '"'
+const SEMICOLON = ';'
+const QUOTE_CHAR = '\''
+const KEYWORD_PREFIX = ':'
+const SHEBANG = "#!"
+const ESCAPE_CHAR = '\\'
+const COMMA = ','
+const NEWLINE = '\n'
+
+-- HELPERS
+
+fn peek(state: ReaderState) -> char
+    if state.pos >= HOST_strlen(state.source)
+        return '\0'
+    return HOST_char_at(state.source, state.pos)
+
+fn advance(state: ReaderState) -> char
+    let ch = HOST_char_at(state.source, state.pos)
+    state.pos = state.pos + 1
+    if ch == NEWLINE
+        state.line = state.line + 1
+        state.col = 1
+    else
+        state.col = state.col + 1
+    return ch
+
+fn at_end(state: ReaderState) -> bool
+    return state.pos >= HOST_strlen(state.source)
+
+fn make_location(state: ReaderState) -> SourceLocation
+    return SourceLocation { source_file: state.file_path, source_line: state.line }
+
+fn reader_error(state: ReaderState, msg: string) -> error
+    return error(state.file_path + ":" + HOST_int_to_string(state.line) + ":" + HOST_int_to_string(state.col) + ": " + msg)
+
+fn is_separator(ch: char) -> bool
+    return ch == ' ' or ch == '\t' or ch == NEWLINE or ch == '\r'
+        or ch == COMMA or ch == OPEN_PAREN or ch == CLOSE_PAREN
+        or ch == OPEN_BRACKET or ch == CLOSE_BRACKET
+        or ch == OPEN_BRACE or ch == CLOSE_BRACE
+        or ch == DOUBLE_QUOTE or ch == SEMICOLON or ch == '\0'
+
+fn skip_shebang(state: ReaderState)
+    if state.pos != 0
+        return
+    if state.pos + 1 >= HOST_strlen(state.source)
+        return
+    if HOST_char_at(state.source, 0) != '#' or HOST_char_at(state.source, 1) != '!'
+        return
+    while not at_end(state) and peek(state) != NEWLINE
+        advance(state)
+
+fn skip_whitespace(state: ReaderState)
+    while not at_end(state)
+        let ch = peek(state)
+        if ch == SEMICOLON
+            while not at_end(state) and peek(state) != NEWLINE
+                advance(state)
+        else if ch == ' ' or ch == '\t' or ch == '\r' or ch == NEWLINE or ch == COMMA
+            advance(state)
+        else
+            return
+
+-- READERS
+
+fn read_string(state: ReaderState) -> SExpr
+    let loc = make_location(state)
+    advance(state)
+    let buf = ""
+    while not at_end(state) and peek(state) != DOUBLE_QUOTE
+        let ch = advance(state)
+        if ch == ESCAPE_CHAR
+            if at_end(state)
+                return reader_error(state, "unterminated escape in string")
+            let esc = advance(state)
+            if esc == 'n'
+                buf = buf + "\n"
+            else if esc == 't'
+                buf = buf + "\t"
+            else if esc == ESCAPE_CHAR
+                buf = buf + "\\"
+            else if esc == DOUBLE_QUOTE
+                buf = buf + "\""
+            else
+                return reader_error(state, "unknown escape: \\" + HOST_char_to_string(esc))
+        else
+            buf = buf + HOST_char_to_string(ch)
+    if at_end(state)
+        return reader_error(state, "unterminated string literal")
+    advance(state)
+    return SExpr { type: SExprType.String, location: loc, value: buf, children: [], keys: [], values: [] }
+
+fn read_atom(state: ReaderState) -> SExpr
+    let loc = make_location(state)
+    let buf = ""
+    while not at_end(state) and not is_separator(peek(state))
+        buf = buf + HOST_char_to_string(advance(state))
+    if buf == "true"
+        return SExpr { type: SExprType.Bool, location: loc, value: "true", children: [], keys: [], values: [] }
+    if buf == "false"
+        return SExpr { type: SExprType.Bool, location: loc, value: "false", children: [], keys: [], values: [] }
+    if buf == "nil"
+        return SExpr { type: SExprType.Nil, location: loc, value: "nil", children: [], keys: [], values: [] }
+    if HOST_is_number(buf)
+        return SExpr { type: SExprType.Number, location: loc, value: buf, children: [], keys: [], values: [] }
+    return SExpr { type: SExprType.Atom, location: loc, value: buf, children: [], keys: [], values: [] }
+
+fn read_keyword(state: ReaderState) -> SExpr
+    let loc = make_location(state)
+    advance(state)
+    let buf = ""
+    while not at_end(state) and not is_separator(peek(state))
+        buf = buf + HOST_char_to_string(advance(state))
+    if HOST_strlen(buf) == 0
+        return reader_error(state, "empty keyword")
+    return SExpr { type: SExprType.Keyword, location: loc, value: buf, children: [], keys: [], values: [] }
+
+fn read_collection(state: ReaderState, close: char, type: SExprType) -> SExpr
+    let loc = make_location(state)
+    advance(state)
+    let items: [SExpr] = []
+    while true
+        skip_whitespace(state)
+        if at_end(state)
+            return reader_error(state, "unterminated " + HOST_char_to_string(close))
+        if peek(state) == close
+            advance(state)
+            break
+        HOST_list_append(items, read_form(state))
+    return SExpr { type: type, location: loc, value: "", children: items, keys: [], values: [] }
+
+fn read_list(state: ReaderState) -> SExpr
+    return read_collection(state, CLOSE_PAREN, SExprType.List)
+
+fn read_vector(state: ReaderState) -> SExpr
+    return read_collection(state, CLOSE_BRACKET, SExprType.Vector)
+
+fn read_map(state: ReaderState) -> SExpr
+    let loc = make_location(state)
+    advance(state)
+    let ks: [SExpr] = []
+    let vs: [SExpr] = []
+    while true
+        skip_whitespace(state)
+        if at_end(state)
+            return reader_error(state, "unterminated map literal")
+        if peek(state) == CLOSE_BRACE
+            advance(state)
+            break
+        HOST_list_append(ks, read_form(state))
+        skip_whitespace(state)
+        if at_end(state) or peek(state) == CLOSE_BRACE
+            return reader_error(state, "map literal requires even number of forms")
+        HOST_list_append(vs, read_form(state))
+    return SExpr { type: SExprType.Map, location: loc, value: "", children: [], keys: ks, values: vs }
+
+fn read_quote(state: ReaderState) -> SExpr
+    let loc = make_location(state)
+    advance(state)
+    skip_whitespace(state)
+    if at_end(state)
+        return reader_error(state, "unexpected end of input after quote")
+    let inner = read_form(state)
+    let quote_sym = SExpr { type: SExprType.Atom, location: loc, value: "quote", children: [], keys: [], values: [] }
+    return SExpr { type: SExprType.List, location: loc, value: "", children: [quote_sym, inner], keys: [], values: [] }
+
+fn read_form(state: ReaderState) -> SExpr
+    skip_whitespace(state)
+    if at_end(state)
+        return reader_error(state, "unexpected end of input")
+    let ch = peek(state)
+    if ch == OPEN_PAREN
+        return read_list(state)
+    if ch == OPEN_BRACKET
+        return read_vector(state)
+    if ch == OPEN_BRACE
+        return read_map(state)
+    if ch == DOUBLE_QUOTE
+        return read_string(state)
+    if ch == QUOTE_CHAR
+        return read_quote(state)
+    if ch == KEYWORD_PREFIX
+        return read_keyword(state)
+    if ch == CLOSE_PAREN or ch == CLOSE_BRACKET or ch == CLOSE_BRACE
+        return reader_error(state, "unexpected '" + HOST_char_to_string(ch) + "'")
+    return read_atom(state)
+
+-- ENTRY
+
+fn read_all(source: string, file_path: string) -> [SExpr]
+    let state = ReaderState { source: source, pos: 0, file_path: file_path, line: 1, col: 1 }
+    skip_shebang(state)
+    let forms: [SExpr] = []
+    while true
+        skip_whitespace(state)
+        if at_end(state)
+            break
+        HOST_list_append(forms, read_form(state))
+    return forms

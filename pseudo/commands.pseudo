@@ -1,0 +1,91 @@
+-- Commands: CLI and REPL command declarations, event types
+--
+-- All commands represent user-initiated actions that trigger work.
+-- All events represent side effects emitted by command handlers.
+-- SourceLoc and LuaChunk are declared in the models module.
+
+-- ─── Enums ───────────────────────────────────────────────────
+
+enum ReloadMode
+    Full
+    Soft
+
+-- ─── CLI Commands ────────────────────────────────────────────
+
+struct NewProject
+    name: string
+
+struct RunFile
+    file_path: string
+    args: [string]
+
+struct BuildFile
+    file_path: string
+
+struct StartREPL
+
+struct RunTests
+
+-- ─── REPL Commands ───────────────────────────────────────────
+
+struct ReloadModule
+    module_name: string
+    mode: ReloadMode
+
+struct ReloadAll
+
+struct ShowDocstring
+    symbol: string
+
+struct RecallResult
+    index: int
+
+struct ShowEnv
+
+struct SwitchNamespace
+    name: string
+
+struct ShowType
+    expr_source: string
+
+struct ResetVM
+
+struct QuitREPL
+
+-- ─── Events ──────────────────────────────────────────────────
+
+struct CompilationCompleted
+    file_path: string
+    lua_chunk: LuaChunk          -- from models
+    duration_ms: int
+
+struct CompilationFailed
+    file_path: string
+    error_message: string
+    source_loc: SourceLoc        -- from models
+
+struct ModuleLoaded
+    namespace_name: string
+
+struct ModuleReloaded
+    namespace_name: string
+    mode: ReloadMode
+
+struct ExprEvaluated
+    expr_index: int
+    result_string: string
+
+struct TestPassed
+    test_name: string
+    assertion_count: int
+
+struct TestFailed
+    test_name: string
+    failure_message: string
+    source_loc: SourceLoc        -- from models
+
+struct TestSuiteCompleted
+    total: int
+    passed: int
+    failed: int
+    assertion_count: int

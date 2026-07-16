@@ -1,0 +1,113 @@
+-- Platform: Capability system for cross-platform target support
+
+-- CAPABILITIES
+
+enum Capability {
+    Terminal
+    Filesystem
+    Process
+    Network
+    HotReload
+}
+
+enum Platform {
+    DesktopMacosArm
+    DesktopMacosIntel
+    DesktopWindowsX64
+    DesktopLinuxX64
+    IOS
+    Android
+    WasmWasi
+    WasmFreestanding
+}
+
+const ALL_CAPABILITIES = [Capability.Terminal, Capability.Filesystem, Capability.Process, Capability.Network, Capability.HotReload]
+const MOBILE_CAPABILITIES = [Capability.Filesystem, Capability.Network]
+const WASI_CAPABILITIES = [Capability.Filesystem]
+const NO_CAPABILITIES: [Capability] = []
+
+const CAPABILITY_COUNT = 5
+const KEYWORD_TERMINAL = "terminal"
+const KEYWORD_FILESYSTEM = "filesystem"
+const KEYWORD_PROCESS = "process"
+const KEYWORD_NETWORK = "network"
+const KEYWORD_HOTRELOAD = "hotreload"
+
+-- PLATFORM_DETECTION
+
+fn detect_platform() -> Platform
+    -- Compile-time: reads SCL_TARGET_TRIPLE preprocessor define
+    let triple = HOST_get_define("SCL_TARGET_TRIPLE")
+    if HOST_str_contains(triple, "aarch64-apple-darwin")
+        return Platform.DesktopMacosArm
+    if HOST_str_contains(triple, "x86_64-apple-darwin")
+        return Platform.DesktopMacosIntel
+    if HOST_str_contains(triple, "x86_64-windows")
+        return Platform.DesktopWindowsX64
+    if HOST_str_contains(triple, "x86_64-linux")
+        return Platform.DesktopLinuxX64
+    if HOST_str_contains(triple, "aarch64-apple-ios")
+        return Platform.IOS
+    if HOST_str_contains(triple, "aarch64-linux-android")
+        return Platform.Android
+    if HOST_str_contains(triple, "wasm32-wasi")
+        return Platform.WasmWasi
+    if HOST_str_contains(triple, "wasm32-freestanding")
+        return Platform.WasmFreestanding
+    return Platform.WasmFreestanding
+
+fn get_platform_capabilities() -> [Capability]
+    let platform = detect_platform()
+    if platform == Platform.DesktopMacosArm or platform == Platform.DesktopMacosIntel
+        return ALL_CAPABILITIES
+    if platform == Platform.DesktopWindowsX64 or platform == Platform.DesktopLinuxX64
+        return ALL_CAPABILITIES
+    if platform == Platform.IOS or platform == Platform.Android
+        return MOBILE_CAPABILITIES
+    if platform == Platform.WasmWasi
+        return WASI_CAPABILITIES
+    return NO_CAPABILITIES
+
+-- RUNTIME_CHECK
+
+fn capability_keyword_to_enum(keyword: string) -> Capability?
+    if keyword == KEYWORD_TERMINAL
+        return Capability.Terminal
+    if keyword == KEYWORD_FILESYSTEM
+        return Capability.Filesystem
+    if keyword == KEYWORD_PROCESS
+        return Capability.Process
+    if keyword == KEYWORD_NETWORK
+        return Capability.Network
+    if keyword == KEYWORD_HOTRELOAD
+        return Capability.HotReload
+    return nil
+
+fn is_capable(cap: Capability, capabilities: [Capability]) -> bool
+    for each c in capabilities
+        if c == cap
+            return true
+    return false
+
+fn capability_name(cap: Capability) -> string
+    if cap == Capability.Terminal
+        return KEYWORD_TERMINAL
+    if cap == Capability.Filesystem
+        return KEYWORD_FILESYSTEM
+    if cap == Capability.Process
+        return KEYWORD_PROCESS
+    if cap == Capability.Network
+        return KEYWORD_NETWORK
+    if cap == Capability.HotReload
+        return KEYWORD_HOTRELOAD
+    return "unknown"
+
+fn capability_error(fn_name: string, cap: Capability) -> string
+    return fn_name + " requires :" + capability_name(cap) + " capability (not available on this platform)"
+
+fn runtime_capable_check(keyword: string) -> bool
+    let cap = capability_keyword_to_enum(keyword)
+    if cap == nil
+        return false
+    let caps = get_platform_capabilities()
+    return is_capable(cap, caps)

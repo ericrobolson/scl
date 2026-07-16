@@ -1,0 +1,173 @@
+-- Project: Scaffolding and scl.toml parsing
+-- Requires SCL_CAP_FILESYSTEM
+
+const CORE_SCL_FILENAME = "core.scl"
+const CORE_TEST_FILENAME = "core_test.scl"
+const SCL_INIT_FILENAME = ".scl_init"
+const SCL_TOML_FILENAME = "scl.toml"
+const DEFAULT_VERSION = "0.1.0"
+const SRC_DIR = "src"
+const TESTS_DIR = "tests"
+
+-- TOML_PARSING ──────────────────────────────────────────────
+
+enum TomlEntry {
+    Section(name: string)
+    KeyValue(key: string, value: string)
+    Blank
+}
+
+fn parse_toml_line(line: string) -> TomlEntry {
+    let trimmed = trim(line)
+    if trimmed == "" or starts_with(trimmed, "#") {
+        return TomlEntry.Blank
+    }
+    if starts_with(trimmed, "[") and ends_with(trimmed, "]") {
+        let name = slice(trimmed, 1, length(trimmed) - 1)
+        return TomlEntry.Section(name: name)
+    }
+    let eq_pos = index_of(trimmed, "=")
+    if eq_pos < 0 {
+        return TomlEntry.Blank
+    }
+    let key = trim(slice(trimmed, 0, eq_pos))
+    let raw_value = trim(slice(trimmed, eq_pos + 1, length(trimmed)))
+    let value = strip_quotes(raw_value)
+    return TomlEntry.KeyValue(key: key, value: value)
+}
+
+fn strip_quotes(s: string) -> string {
+    if length(s) >= 2 and starts_with(s, "\"") and ends_with(s, "\"") {
+        return slice(s, 1, length(s) - 1)
+    }
+    return s
+}
+
+fn parse_scl_toml(file_path: string) -> Result<ProjectConfig, string> {
+    let content = HOST_read_file(file_path)
+    if content == nil {
+        return Err("cannot read " + file_path)
+    }
+
+    let lines = split(content, "\n")
+    let current_section = ""
+    let name = ""
+    let version = DEFAULT_VERSION
+    let entry_path = ""
+    let test_dir = TESTS_DIR
+
+    for line in lines {
+        let entry = parse_toml_line(line)
+        match entry {
+            TomlEntry.Section(s) -> current_section = s
+            TomlEntry.KeyValue(k, v) -> {
+                if current_section == "project" {
+                    if k == "name"    -> name = v
+                    if k == "version" -> version = v
+                    if k == "entry"   -> entry_path = v
+                }
+                if current_section == "test" {
+                    if k == "dir" -> test_dir = v
+                }
+            }
+            TomlEntry.Blank -> {}
+        }
+    }
+
+    if name == "" {
+        return Err("missing project.name in " + file_path)
+    }
+    if entry_path == "" {
+        entry_path = SRC_DIR + "/" + name + "/" + CORE_SCL_FILENAME
+    }
+
+    return Ok(ProjectConfig {
+        name: name,
+        version: version,
+        entry_path: entry_path,
+        test_dir: test_dir,
+        capabilities: []
+    })
+}
+
+-- TEMPLATES ─────────────────────────────────────────────────
+
+fn generate_core_scl(name: string) -> string {
+    return "(ns " + name + ".core\n"
+         + "  (:require [scl.io :as io]))\n"
+         + "\n"
+         + "(defn main [args]\n"
+         + "  (io/println \"hello world\"))\n"
+}
+
+fn generate_core_test_scl(name: string) -> string {
+    return "(ns " + name + ".core-test\n"
+         + "  (:require [" + name + ".core :as core]))\n"
+         + "\n"
+         + "(deftest placeholder\n"
+         + "  (assert= 1 1))\n"
+}
+
+fn generate_scl_toml(name: string) -> string {
+    let entry = SRC_DIR + "/" + name + "/" + CORE_SCL_FILENAME
+    return "[project]\n"
+         + "name = \"" + name + "\"\n"
+         + "version = \"" + DEFAULT_VERSION + "\"\n"
+         + "entry = \"" + entry + "\"\n"
+         + "\n"
+         + "[test]\n"
+         + "dir = \"" + TESTS_DIR + "\"\n"
+}
+
+-- SCAFFOLDING ───────────────────────────────────────────────
+
+fn create_directories(base_path: string, name: string) {
+    let src_dir = HOST_path_join(base_path, SRC_DIR, name)
+    let test_dir = HOST_path_join(base_path, TESTS_DIR, name)
+    HOST_mkdir(src_dir)
+    HOST_mkdir(test_dir)
+}
+
+fn write_template_files(base_path: string, name: string) {
+    let src_dir = HOST_path_join(base_path, SRC_DIR, name)
+    let test_dir = HOST_path_join(base_path, TESTS_DIR, name)
+
+    HOST_write_file(
+        HOST_path_join(src_dir, CORE_SCL_FILENAME),
+        generate_core_scl(name)
+    )
+    HOST_write_file(
+        HOST_path_join(test_dir, CORE_TEST_FILENAME),
+        generate_core_test_scl(name)
+    )
+    HOST_write_file(
+        HOST_path_join(base_path, SCL_INIT_FILENAME),
+        ""
+    )
+    HOST_write_file(
+        HOST_path_join(base_path, SCL_TOML_FILENAME),
+        generate_scl_toml(name)
+    )
+}
+
+fn scaffold_project(name: string) -> Result<void, string> {
+    let base_path = HOST_path_join(".", name)
+    if HOST_path_exists(base_path) {
+        return Err("directory already exists: " + name)
+    }
+    HOST_mkdir(base_path)
+    create_directories(base_path, name)
+    write_template_files(base_path, name)
+    HOST_println("created project: " + name)
+    return Ok(void)
+}
+
+-- ENTRY ─────────────────────────────────────────────────────
+
+fn handle_new_command(args: list<string>) -> Result<void, string> {
+    if length(args) < 1 {
+        return Err("usage: scl new <project-name>")
+    }
+    let name = args[0]
+    return scaffold_project(name)
+}

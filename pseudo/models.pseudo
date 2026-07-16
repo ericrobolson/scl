@@ -1,0 +1,146 @@
+-- Models: Data types for the SCL compilation pipeline
+
+const MAX_ARITY = 20
+const MAX_DESTRUCTURE_DEPTH = 4
+const MAX_MACRO_EXPANSION_DEPTH = 256
+const MAX_NAMESPACE_DEPS = 64
+
+enum SExprType {
+    List
+    Atom
+    Vector
+    Map
+    Keyword
+    String
+    Number
+    Bool
+    Nil
+}
+
+enum NodeType {
+    Def
+    Defn
+    Fn
+    Let
+    If
+    Do
+    Quote
+    Defmacro
+    Ns
+    TryCatch
+    Coroutine
+    Yield
+    Resume
+    LoopRecur
+    Deftest
+    LuaInterop
+    FnCall
+}
+
+enum TestStatus {
+    Pass
+    Fail
+    Error
+}
+
+enum Capability {
+    Terminal
+    Filesystem
+    Process
+    Network
+    HotReload
+}
+
+enum DestructureKind {
+    Sequential
+    Associative
+}
+
+struct SourceLocation {
+    source_file: string
+    source_line: int
+}
+
+struct SExpr {
+    type: SExprType
+    location: SourceLocation
+    value: string
+    children: list<SExpr>
+    keys: list<SExpr>
+    values: list<SExpr>
+}
+
+struct DestructureBinding {
+    kind: DestructureKind
+    names: list<string>
+    rest_name: string?
+    key_names: list<string>
+    nested: list<DestructureBinding>
+}
+
+struct ASTNode {
+    node_type: NodeType
+    expr: SExpr
+    children: list<ASTNode>
+}
+
+struct ArityBranch {
+    params: list<string>
+    destructures: list<DestructureBinding>
+    body: ASTNode
+    param_count: int
+    is_variadic: bool
+}
+
+struct Namespace {
+    name: string
+    definitions: map<string, ASTNode>
+    docstrings: map<string, string>
+    required_modules: list<string>
+}
+
+struct MacroDef {
+    name: string
+    params: list<string>
+    body: ASTNode
+    namespace: string
+}
+
+struct DefnNode {
+    name: string
+    namespace: string
+    arity_branches: list<ArityBranch>
+    docstring: string?
+    is_public: bool
+}
+
+struct TestCase {
+    name: string
+    namespace: string
+    body: ASTNode
+}
+
+struct TestResult {
+    test_name: string
+    status: TestStatus
+    assertion_count: int
+    failure_message: string?
+}
+
+struct SourceMapping {
+    scl_line: int
+    lua_line: int
+}
+
+struct LuaChunk {
+    lua_source: string
+    source_map: list<SourceMapping>
+}
+
+struct ProjectConfig {
+    name: string
+    version: string
+    entry_path: string
+    test_dir: string
+    capabilities: list<Capability>
+}

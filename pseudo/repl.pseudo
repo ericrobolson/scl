@@ -1,0 +1,200 @@
+-- REPL: Interactive REPL with hot reload, completion, and syntax highlighting
+-- STATE
+const HISTORY_PATH = "~/.scl/history"
+const GLOBAL_INIT_PATH = "~/.scl/init.scl"
+const PROJECT_INIT_PATH = ".scl_init"
+const CONTINUATION_PROMPT = "...> "
+const COMMAND_PREFIX = ':'
+const MAX_RESULT_HISTORY = 512
+const SCL_KEYWORDS = ["def", "defn", "defmacro", "fn", "let", "if", "do",
+                       "ns", "require", "quote", "loop", "recur", "try", "catch"]
+enum HighlightColor { Blue, Green, Yellow, Gray, Default }
+struct ResultEntry { index: int, result: string }
+struct ReplState {
+    vm_state: VMState, current_ns: string, result_history: list<ResultEntry>,
+    expr_counter: int, reader_state: ReaderState, expander_state: ExpanderState,
+    capabilities: list<Capability>, module_mtimes: map<string, int>
+}
+-- BALANCE_CHECK
+fn is_balanced(input: string) -> bool
+    let paren = 0, bracket = 0, brace = 0, in_str = false
+    let i = 0
+    while i < HOST_strlen(input)
+        let ch = HOST_char_at(input, i)
+        if in_str
+            if ch == '\\' and i + 1 < HOST_strlen(input)
+                i = i + 2
+                continue
+            if ch == '"' then in_str = false
+        else if ch == '"' then in_str = true
+        else if ch == ';'
+            while i < HOST_strlen(input) and HOST_char_at(input, i) != '\n'
+                i = i + 1
+            continue
+        else if ch == '(' then paren = paren + 1
+        else if ch == ')' then paren = paren - 1
+        else if ch == '[' then bracket = bracket + 1
+        else if ch == ']' then bracket = bracket - 1
+        else if ch == '{' then brace = brace + 1
+        else if ch == '}' then brace = brace - 1
+        i = i + 1
+    return paren == 0 and bracket == 0 and brace == 0 and not in_str
+-- COMMANDS
+fn show_docstring(symbol: string, state: ReplState)
+    let doc = HOST_vm_get_docstring(state.vm_state, state.current_ns, symbol)
+    if doc == nil then HOST_println("No docstring for: " + symbol)
+    else HOST_println(symbol + "\n  " + doc)
+fn repl_dispatch_command(input: string, state: ReplState)
+    let parts = HOST_split_whitespace(HOST_trim(input))
+    let cmd = parts[0]
+    let has_arg = HOST_list_len(parts) >= 2
+    if cmd == ":q"
+        save_history(state)
+        HOST_exit(0)
+    else if cmd == ":reset"
+        state.vm_state = HOST_create_vm()
+        state.result_history = []
+        state.expr_counter = 0
+        state.module_mtimes = {}
+        HOST_println("VM reset.")
+    else if cmd == ":env"
+        for name in HOST_vm_get_bindings(state.vm_state, state.current_ns)
+            HOST_println("  " + name)
+    else if cmd == ":ns" and has_arg
+        state.current_ns = parts[1]
+        HOST_println("Switched to namespace: " + state.current_ns)
+    else if cmd == ":h" and has_arg
+        show_docstring(parts[1], state)
+    else if cmd == ":v" and has_arg
+        let idx = HOST_parse_int(parts[1])
+        for entry in state.result_history
+            if entry.index == idx
+                HOST_println(entry.result)
+                return
+        HOST_println("No result at index " + parts[1])
+    else if cmd == ":t" and has_arg
+        let result = repl_eval(HOST_join(HOST_slice(parts, 1), " "), state)
+        HOST_println("=> " + HOST_vm_type_of(state.vm_state, result))
+    else if cmd == ":r" and has_arg
+        if parts[1] == "*" then reload_all_changed(state)
+        else reload_module(parts[1], ReloadMode.Full, state)
+    else if cmd == ":r!" and has_arg
+        reload_module(parts[1], ReloadMode.Soft, state)
+    else HOST_println("Unknown command: " + cmd)
+-- HOT_RELOAD
+fn reload_module(name: string, mode: ReloadMode, state: ReplState)
+    let path = HOST_vm_find_module_source(state.vm_state, name)
+    if path == nil
+        HOST_println("Cannot find source for module: " + name)
+        return
+    let expanded = expand_all(read_all(HOST_read_file(path), path), state.expander_state)
+    let chunk = codegen(expanded)
+    if mode == ReloadMode.Full
+        HOST_vm_clear_loaded(state.vm_state, name)
+        HOST_vm_execute(state.vm_state, chunk.lua_source)
+        HOST_println("Reloaded (full): " + name)
+    else
+        HOST_vm_replace_defns(state.vm_state, name, chunk.lua_source)
+        HOST_println("Reloaded (soft): " + name)
+    state.module_mtimes[name] = HOST_file_mtime(path)
+fn reload_all_changed(state: ReplState)
+    let count = 0
+    for name, last_mtime in state.module_mtimes
+        let path = HOST_vm_find_module_source(state.vm_state, name)
+        if path != nil and HOST_file_mtime(path) > last_mtime
+            reload_module(name, ReloadMode.Full, state)
+            count = count + 1
+    HOST_println(if count == 0 then "No modules changed."
+                 else "Reloaded " + HOST_int_to_string(count) + " module(s).")
+-- COMPLETION
+fn setup_completion(state: ReplState)
+    HOST_replxx_set_completer(fn(prefix: string) -> list<string>
+        let out: list<string> = []
+        for ns in HOST_vm_get_namespaces(state.vm_state)
+            if HOST_starts_with(ns, prefix) then HOST_list_append(out, ns)
+        for name in HOST_vm_get_bindings(state.vm_state, state.current_ns)
+            if HOST_starts_with(name, prefix) then HOST_list_append(out, name)
+        for kw in SCL_KEYWORDS
+            if HOST_starts_with(kw, prefix) then HOST_list_append(out, kw)
+        return out)
+fn setup_highlighting(state: ReplState)
+    HOST_replxx_set_highlighter(fn(input: string) -> list<(int, int, HighlightColor)>
+        let spans: list<(int, int, HighlightColor)> = []
+        let i = 0
+        while i < HOST_strlen(input)
+            let start = i
+            let ch = HOST_char_at(input, i)
+            if ch == '"'
+                i = i + 1
+                while i < HOST_strlen(input) and HOST_char_at(input, i) != '"'
+                    if HOST_char_at(input, i) == '\\' then i = i + 1
+                    i = i + 1
+                HOST_list_append(spans, (start, i + 1, HighlightColor.Green))
+                i = i + 1
+            else if ch == ';'
+                while i < HOST_strlen(input) and HOST_char_at(input, i) != '\n' then i = i + 1
+                HOST_list_append(spans, (start, i, HighlightColor.Gray))
+            else if HOST_is_digit(ch)
+                while i < HOST_strlen(input) and not is_separator(HOST_char_at(input, i)) then i = i + 1
+                HOST_list_append(spans, (start, i, HighlightColor.Yellow))
+            else if not is_separator(ch)
+                while i < HOST_strlen(input) and not is_separator(HOST_char_at(input, i)) then i = i + 1
+                if HOST_list_contains(SCL_KEYWORDS, HOST_substring(input, start, i))
+                    HOST_list_append(spans, (start, i, HighlightColor.Blue))
+            else i = i + 1
+        return spans)
+-- ENTRY
+fn load_init_files(state: ReplState)
+    if not HOST_list_contains(state.capabilities, Capability.Filesystem) then return
+    let global = HOST_expand_path(GLOBAL_INIT_PATH)
+    if HOST_file_exists(global) then repl_eval(HOST_read_file(global), state)
+    if HOST_file_exists(PROJECT_INIT_PATH) then repl_eval(HOST_read_file(PROJECT_INIT_PATH), state)
+
+fn save_history(state: ReplState)
+    if HOST_list_contains(state.capabilities, Capability.Filesystem)
+        HOST_replxx_save_history(HOST_expand_path(HISTORY_PATH))
+
+fn repl_eval(input: string, state: ReplState) -> string
+    let last_result = "nil"
+    for form in read_all(input, "<repl>")
+        last_result = HOST_vm_execute(state.vm_state, codegen(expand(form, state.expander_state)).lua_source)
+    state.expr_counter = state.expr_counter + 1
+    HOST_list_append(state.result_history,
+                     ResultEntry { index: state.expr_counter, result: last_result })
+    if HOST_list_len(state.result_history) > MAX_RESULT_HISTORY
+        state.result_history = HOST_slice(state.result_history, 1)
+    return last_result
+
+fn repl_start(vm: VMState, capabilities: list<Capability>)
+    if not HOST_list_contains(capabilities, Capability.Terminal)
+        HOST_println("REPL requires SCL_CAP_TERMINAL")
+        return
+    let state = ReplState {
+        vm_state: vm, current_ns: "user", result_history: [],
+        expr_counter: 0, reader_state: init_reader(), expander_state: init_expander(vm),
+        capabilities: capabilities, module_mtimes: {}
+    }
+    setup_completion(state)
+    setup_highlighting(state)
+    load_init_files(state)
+    if HOST_list_contains(capabilities, Capability.Filesystem)
+        HOST_replxx_load_history(HOST_expand_path(HISTORY_PATH))
+    let buffer = ""
+    while true
+        let prompt = if HOST_strlen(buffer) > 0 then CONTINUATION_PROMPT
+                     else state.current_ns + "> "
+        let line = HOST_replxx_readline(prompt)
+        if line == nil
+            save_history(state)
+            return
+        buffer = buffer + line + "\n"
+        if not is_balanced(buffer) then continue
+        let input = HOST_trim(buffer)
+        buffer = ""
+        if HOST_strlen(input) == 0 then continue
+        if HOST_char_at(input, 0) == COMMAND_PREFIX
+            repl_dispatch_command(input, state)
+        else
+            let result = repl_eval(input, state)
+            HOST_println("[" + HOST_int_to_string(state.expr_counter) + "] => " + result)
+    save_history(state)
